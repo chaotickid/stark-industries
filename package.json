@@ -1,0 +1,17 @@
+{
+  "name": "stark_solutions",
+  "version": "1.0.0",
+  "description": "Client and Inventory Manager desktop app",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3"
+  },
+  "devDependencies": {
+    "electron": "33.0.0",
+    "electron-builder": "^25.0.0"
+  }
+}
