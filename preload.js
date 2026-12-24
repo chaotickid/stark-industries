@@ -38,6 +38,11 @@ contextBridge.exposeInMainWorld('api', {
   getClientBillsMeta: (clientId) => ipcRenderer.invoke('bills:metaByClient', clientId),
   saveBillMeta: (data) => ipcRenderer.invoke('bills:saveMeta', data),
   deleteBill: (txnIds, billId) => ipcRenderer.invoke('bills:delete', txnIds, billId),
+  emailBillPdf: (payload) => ipcRenderer.invoke('bills:emailPdf', payload),
+
+  // Email backup settings (global in data.json)
+  getEmailSettings: () => ipcRenderer.invoke('email:getSettings'),
+  saveEmailSettings: (data) => ipcRenderer.invoke('email:saveSettings', data),
 
   // Admin routes
   getStats: () => ipcRenderer.invoke('admin:stats'),

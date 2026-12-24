@@ -3,11 +3,14 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
+const tls = require('tls');
+const net = require('net');
 const store = require('./store');
 
 // ==================== HARDWARE MAC AUTHORIZATION ====================
 // Authorized device MAC address (checked fresh on EVERY sign-in attempt)
 const AUTHORIZED_MAC = normalizeMac('74-13-EA-36-1A-50');
+// const AUTHORIZED_MAC = normalizeMac('66-68-68-A2-D0-A9');
 const SESSION_CHECK_TTL_MS = 2500;
 
 let mainWin = null;
@@ -145,6 +148,242 @@ async function requireAuth({ adminOnly = false, requireCompany = false } = {}) {
   return currentSession;
 }
 
+
+// ==================== BUILT-IN ZERO-DEPENDENCY SMTP & PDF ENGINE ====================
+// Works directly with Node.js tls/net — NO extra npm install required!
+function encodeHeaderUtf8(str) {
+  const s = String(str || '');
+  if (/^[\x20-\x7E]*$/.test(s)) return s;
+  return `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
+}
+
+function dotStuff(str) {
+  return String(str || '').replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..');
+}
+
+function chunkBase64(buf) {
+  const b64 = buf.toString('base64');
+  const lines = [];
+  for (let i = 0; i < b64.length; i += 76) {
+    lines.push(b64.slice(i, i + 76));
+  }
+  return lines.join('\r\n');
+}
+
+function buildMimeEmailWithPdf({ fromEmail, toEmail, subject, bodyText, pdfFilename, pdfBuffer }) {
+  const boundary = `----=_StarkBoundary_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const safeName = String(pdfFilename || 'Invoice.pdf').replace(/["\r\n\\]/g, '_');
+  const dateHdr = new Date().toUTCString();
+  const msgId = `<${Date.now()}.${Math.random().toString(36).slice(2)}@stark-industries.local>`;
+
+  const parts = [
+    `From: Stark Industries <${fromEmail}>`,
+    `To: <${toEmail}>`,
+    `Subject: ${encodeHeaderUtf8(subject)}`,
+    `Date: ${dateHdr}`,
+    `Message-ID: ${msgId}`,
+    `MIME-Version: 1.0`,
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    ``,
+    `--${boundary}`,
+    `Content-Type: text/plain; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    chunkBase64(Buffer.from(String(bodyText || ''), 'utf8')),
+    ``,
+    `--${boundary}`,
+    `Content-Type: application/pdf; name="${safeName}"`,
+    `Content-Disposition: attachment; filename="${safeName}"`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    chunkBase64(pdfBuffer),
+    ``,
+    `--${boundary}--`,
+    ``
+  ];
+  return parts.join('\r\n');
+}
+
+function sendSmtpEmail({ smtpHost, smtpPort, smtpSecure, fromEmail, appPassword, toEmail, subject, bodyText, pdfFilename, pdfBuffer }) {
+  return new Promise((resolve, reject) => {
+    const host = String(smtpHost || 'smtp.gmail.com').trim();
+    const port = parseInt(smtpPort, 10) || 465;
+    const useImplicitTls = smtpSecure !== false && port === 465;
+    const user = String(fromEmail || '').trim();
+    const pass = String(appPassword || '').replace(/\s+/g, '');
+    const rcpt = String(toEmail || '').trim();
+
+    if (!user) return reject(new Error('Sender Email (From) is not configured in Settings.'));
+    if (!pass) return reject(new Error('Email App Password is not configured in Settings.'));
+    if (!rcpt) return reject(new Error('Backup Recipient Email (To) is not configured in Settings.'));
+
+    let socket = null;
+    let settled = false;
+    let buffer = '';
+    let waitResolve = null;
+    let waitReject = null;
+    let responseLines = [];
+
+    const timer = setTimeout(() => {
+      finishError(new Error('SMTP connection timed out (check internet & firewall settings).'));
+    }, 30000);
+
+    function cleanup() {
+      clearTimeout(timer);
+      if (socket && !socket.destroyed) {
+        try { socket.end(); socket.destroy(); } catch (_e) {}
+      }
+    }
+
+    function finishOk(val) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    }
+
+    function finishError(err) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    }
+
+    function attachListeners(s) {
+      s.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        let idx;
+        while ((idx = buffer.indexOf('\r\n')) !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          responseLines.push(line);
+          // End of SMTP multi-line response has a space at index 3 (e.g. "250 OK")
+          if (/^\d{3} /.test(line)) {
+            const full = responseLines.join('\n');
+            const code = parseInt(line.slice(0, 3), 10);
+            responseLines = [];
+            if (waitResolve) {
+              const r = waitResolve;
+              waitResolve = null;
+              waitReject = null;
+              r({ code, text: full });
+            }
+          }
+        }
+      });
+      s.on('error', (err) => {
+        if (waitReject) {
+          const rj = waitReject;
+          waitResolve = null;
+          waitReject = null;
+          rj(err);
+        }
+        finishError(err);
+      });
+    }
+
+    function readResponse() {
+      return new Promise((res, rej) => {
+        waitResolve = res;
+        waitReject = rej;
+      });
+    }
+
+    async function sendCmd(cmd, expectedCodes) {
+      const p = readResponse();
+      socket.write(cmd + '\r\n');
+      const resp = await p;
+      if (!expectedCodes.includes(resp.code)) {
+        throw new Error(`SMTP error (${resp.code}): ${resp.text}`);
+      }
+      return resp;
+    }
+
+    async function runConversation() {
+      try {
+        const greet = await readResponse();
+        if (greet.code !== 220) throw new Error(`SMTP greeting failed (${greet.code}): ${greet.text}`);
+
+        await sendCmd('EHLO stark-industries.local', [250]);
+
+        if (!useImplicitTls) {
+          await sendCmd('STARTTLS', [220]);
+          const oldSock = socket;
+          oldSock.removeAllListeners('data');
+          oldSock.removeAllListeners('error');
+          socket = tls.connect({ socket: oldSock, servername: host });
+          attachListeners(socket);
+          await new Promise((res, rej) => {
+            socket.once('secureConnect', res);
+            socket.once('error', rej);
+          });
+          await sendCmd('EHLO stark-industries.local', [250]);
+        }
+
+        await sendCmd('AUTH LOGIN', [334]);
+        await sendCmd(Buffer.from(user, 'utf8').toString('base64'), [334]);
+        await sendCmd(Buffer.from(pass, 'utf8').toString('base64'), [235]);
+
+        await sendCmd(`MAIL FROM:<${user}>`, [250]);
+        await sendCmd(`RCPT TO:<${rcpt}>`, [250, 251]);
+        await sendCmd('DATA', [354]);
+
+        const mime = buildMimeEmailWithPdf({ fromEmail: user, toEmail: rcpt, subject, bodyText, pdfFilename, pdfBuffer });
+        const dataDone = readResponse();
+        socket.write(dotStuff(mime) + '\r\n.\r\n');
+        const dataResp = await dataDone;
+        if (dataResp.code !== 250) {
+          throw new Error(`SMTP send rejected (${dataResp.code}): ${dataResp.text}`);
+        }
+
+        try { await sendCmd('QUIT', [221, 250]); } catch (_e) {}
+        finishOk({ accepted: true, to: rcpt });
+      } catch (err) {
+        finishError(err);
+      }
+    }
+
+    if (useImplicitTls) {
+      socket = tls.connect({ host, port, servername: host });
+      attachListeners(socket);
+      socket.once('secureConnect', () => runConversation());
+    } else {
+      socket = net.connect({ host, port });
+      attachListeners(socket);
+      socket.once('connect', () => runConversation());
+    }
+  });
+}
+
+async function generateInvoicePdfBuffer(invoiceHtmlDocument, pageSize = 'A4') {
+  let pdfWin = new BrowserWindow({
+    show: false,
+    width: pageSize === 'A5' ? 620 : 860,
+    height: 1120,
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      javascript: false
+    }
+  });
+
+  try {
+    const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(invoiceHtmlDocument);
+    await pdfWin.loadURL(dataUrl);
+    const pdfBuffer = await pdfWin.webContents.printToPDF({
+      printBackground: true,
+      pageSize: pageSize === 'A5' ? 'A5' : 'A4',
+      margins: { marginType: 'custom', top: 0.25, bottom: 0.25, left: 0.25, right: 0.25 }
+    });
+    return pdfBuffer;
+  } finally {
+    if (pdfWin && !pdfWin.isDestroyed()) {
+      pdfWin.destroy();
+    }
+  }
+}
+
 let isEnforcingFullSize = false;
 
 function getFullWorkArea() {
@@ -175,6 +414,7 @@ function createWindow() {
 
   mainWin = new BrowserWindow({
     title: 'Stark Industries',
+    icon: path.join(__dirname, 'logo.ico'),
     x: wa.x,
     y: wa.y,
     width: wa.width,
@@ -397,6 +637,84 @@ app.whenReady().then(() => {
   handle('bills:delete', async (txnIds, billId) => {
     const session = await requireAuth({ requireCompany: true });
     return store.deleteBill(session.companyId, txnIds, billId);
+  });
+
+  // --- EMAIL BACKUP SETTINGS & BILL PDF MAILER ---
+  handle('email:getSettings', async () => {
+    await requireAuth();
+    return store.getEmailSettings({ maskPassword: true });
+  });
+
+  handle('email:saveSettings', async (payload) => {
+    await requireAuth();
+    return store.saveEmailSettings(payload);
+  });
+
+  handle('bills:emailPdf', async (payload = {}) => {
+    const session = await requireAuth({ requireCompany: true });
+    const emailCfg = store.getEmailSettings({ maskPassword: false });
+    if (!emailCfg.toEmail || !emailCfg.fromEmail || !emailCfg.appPassword) {
+      throw makeError(
+        'Email backup is not configured yet. Open Settings → Email Backup Setup to add your Mail ID and Gmail App Password.',
+        'EMAIL_NOT_CONFIGURED'
+      );
+    }
+
+    const {
+      billId = '',
+      clientId = '',
+      invoiceNo = '',
+      invoiceDate = '',
+      receivedAmount = null,
+      txnIds = [],
+      subject = 'Bill_Invoice',
+      bodyText = '',
+      pdfFilename = 'Invoice.pdf',
+      invoiceHtml = '',
+      pageSize = 'A4'
+    } = payload;
+
+    if (!invoiceHtml) {
+      throw makeError('Invoice HTML content is missing.', 'INVALID_INPUT');
+    }
+
+    // 1. Internally render the bill HTML to a real PDF buffer in a hidden window
+    const pdfBuffer = await generateInvoicePdfBuffer(invoiceHtml, pageSize);
+
+    // 2. Send email with PDF attached via built-in TLS/SSL SMTP
+    await sendSmtpEmail({
+      smtpHost: emailCfg.smtpHost,
+      smtpPort: emailCfg.smtpPort,
+      smtpSecure: emailCfg.smtpSecure,
+      fromEmail: emailCfg.fromEmail,
+      appPassword: emailCfg.appPassword,
+      toEmail: emailCfg.toEmail,
+      subject,
+      bodyText,
+      pdfFilename,
+      pdfBuffer
+    });
+
+    // 3. Persist emailedAt / emailedTo status in data.json for the "Backup to Mail" column
+    const updatedBill = billId
+      ? store.markBillEmailed(session.companyId, {
+          billId,
+          clientId,
+          invoiceNo,
+          invoiceDate,
+          receivedAmount,
+          txnIds,
+          emailedTo: emailCfg.toEmail
+        })
+      : null;
+
+    return {
+      sentTo: emailCfg.toEmail,
+      subject,
+      pdfFilename,
+      emailedAt: updatedBill ? updatedBill.emailedAt : new Date().toISOString(),
+      billId
+    };
   });
 
   // --- PROTECTED ADMIN ROUTES ---

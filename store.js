@@ -102,6 +102,7 @@ function makeCompanyObject(overrides = {}, legacyData = null) {
     email: String(overrides.email ?? (isDefaultSeed ? DEFAULT_COMPANY_SEED.email : '')).trim(),
     state: String(overrides.state ?? (isDefaultSeed ? DEFAULT_COMPANY_SEED.state : '')).trim(),
     gstin: String(overrides.gstin ?? '').trim(),
+    logoDataUrl: String(overrides.logoDataUrl ?? '').trim(),
     terms: String(overrides.terms ?? 'Thank you for doing business with us.').trim(),
     accent: sanitizeAccent(overrides.accent || (isDefaultSeed ? DEFAULT_COMPANY_SEED.accent : 'cyan')),
     invoiceCounter: sanitizeCounter(overrides.invoiceCounter, isDefaultSeed ? DEFAULT_COMPANY_SEED.invoiceCounter : 1),
@@ -145,11 +146,30 @@ function normalizeStoreData(raw) {
     throw new Error('Invalid backup file format');
   }
 
+  const emailSettings = (raw.emailSettings && typeof raw.emailSettings === 'object')
+    ? {
+        toEmail: String(raw.emailSettings.toEmail || '').trim(),
+        fromEmail: String(raw.emailSettings.fromEmail || '').trim(),
+        smtpHost: String(raw.emailSettings.smtpHost || 'smtp.gmail.com').trim(),
+        smtpPort: parseInt(raw.emailSettings.smtpPort, 10) || 465,
+        smtpSecure: raw.emailSettings.smtpSecure !== false,
+        appPassword: String(raw.emailSettings.appPassword || '').trim()
+      }
+    : {
+        toEmail: '',
+        fromEmail: '',
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 465,
+        smtpSecure: true,
+        appPassword: ''
+      };
+
   return {
     data: {
       version: 2,
       users,
-      companies
+      companies,
+      emailSettings
     },
     migrated
   };
@@ -221,6 +241,7 @@ function summarizeCompany(c) {
     email: c.email || '',
     state: c.state || '',
     gstin: c.gstin || '',
+    logoDataUrl: c.logoDataUrl || '',
     terms: c.terms || '',
     accent: sanitizeAccent(c.accent),
     invoiceCounter: sanitizeCounter(c.invoiceCounter, 1),
@@ -311,6 +332,7 @@ function createCompany(payload = {}) {
     email: payload.email || '',
     state: payload.state || '',
     gstin: payload.gstin || '',
+    logoDataUrl: String(payload.logoDataUrl || '').trim(),
     terms: payload.terms ?? 'Thank you for doing business with us.',
     accent: payload.accent || 'cyan',
     invoiceCounter: sanitizeCounter(payload.invoiceCounter, 1),
@@ -342,6 +364,7 @@ function updateCompany(companyId, payload = {}) {
   if (payload.email !== undefined) company.email = String(payload.email).trim();
   if (payload.state !== undefined) company.state = String(payload.state).trim();
   if (payload.gstin !== undefined) company.gstin = String(payload.gstin).trim();
+  if (payload.logoDataUrl !== undefined) company.logoDataUrl = String(payload.logoDataUrl || '').trim();
   if (payload.terms !== undefined) company.terms = String(payload.terms).trim();
   if (payload.accent !== undefined) company.accent = sanitizeAccent(payload.accent);
   if (payload.invoiceCounter !== undefined) {
@@ -741,6 +764,98 @@ function getStats(companyId) {
   };
 }
 
+// --- EMAIL BACKUP SETTINGS (global across companies in data.json) ---
+function getEmailSettings({ maskPassword = false } = {}) {
+  const data = readData();
+  const s = data.emailSettings || {
+    toEmail: '',
+    fromEmail: '',
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 465,
+    smtpSecure: true,
+    appPassword: ''
+  };
+  if (maskPassword) {
+    return {
+      toEmail: s.toEmail,
+      fromEmail: s.fromEmail,
+      smtpHost: s.smtpHost,
+      smtpPort: s.smtpPort,
+      smtpSecure: s.smtpSecure,
+      hasPassword: Boolean(s.appPassword)
+    };
+  }
+  return { ...s };
+}
+
+function saveEmailSettings(payload = {}) {
+  const data = readData();
+  const prev = data.emailSettings || {
+    toEmail: '',
+    fromEmail: '',
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 465,
+    smtpSecure: true,
+    appPassword: ''
+  };
+  const next = {
+    toEmail: payload.toEmail !== undefined ? String(payload.toEmail || '').trim() : prev.toEmail,
+    fromEmail: payload.fromEmail !== undefined ? String(payload.fromEmail || '').trim() : prev.fromEmail,
+    smtpHost: payload.smtpHost !== undefined ? (String(payload.smtpHost || '').trim() || 'smtp.gmail.com') : prev.smtpHost,
+    smtpPort: payload.smtpPort !== undefined ? (parseInt(payload.smtpPort, 10) || 465) : prev.smtpPort,
+    smtpSecure: payload.smtpSecure !== undefined ? Boolean(payload.smtpSecure) : prev.smtpSecure,
+    appPassword: (payload.appPassword !== undefined && String(payload.appPassword || '').trim() !== '')
+      ? String(payload.appPassword).replace(/\s+/g, '')
+      : prev.appPassword
+  };
+  data.emailSettings = next;
+  saveData(data);
+  return {
+    toEmail: next.toEmail,
+    fromEmail: next.fromEmail,
+    smtpHost: next.smtpHost,
+    smtpPort: next.smtpPort,
+    smtpSecure: next.smtpSecure,
+    hasPassword: Boolean(next.appPassword)
+  };
+}
+
+function markBillEmailed(companyId, { billId, clientId, invoiceNo, invoiceDate, receivedAmount, txnIds = [], emailedTo = '' } = {}) {
+  const cleanBillId = String(billId || '').trim();
+  if (!cleanBillId) throw new Error('Bill ID is required');
+  const data = readData();
+  const company = requireCompany(data, companyId);
+  const bills = ensureBillsArray(company);
+  const now = new Date().toISOString();
+
+  if (Array.isArray(txnIds) && txnIds.length) {
+    const idSet = new Set(txnIds.map(String));
+    company.transactions.forEach(t => {
+      if (idSet.has(t.id)) t.billId = cleanBillId;
+    });
+  }
+
+  let bill = bills.find(b => b.id === cleanBillId);
+  if (!bill) {
+    bill = {
+      id: cleanBillId,
+      clientId: clientId || '',
+      invoiceNo: String(invoiceNo || '').trim(),
+      invoiceDate: String(invoiceDate || '').trim(),
+      receivedAmount: (receivedAmount !== undefined && receivedAmount !== null && receivedAmount !== '') ? Number(receivedAmount) : null,
+      createdAt: now,
+      updatedAt: now
+    };
+    bills.push(bill);
+  }
+  bill.emailedAt = now;
+  bill.emailedTo = String(emailedTo || '').trim();
+  bill.updatedAt = now;
+  company.updatedAt = now;
+  saveData(data);
+  return bill;
+}
+
 // --- BACKUP RESTORE (accepts both v2 multi-company and legacy v1 single-company JSON) ---
 function restoreFromObject(raw) {
   const { data } = normalizeStoreData(raw);
@@ -757,6 +872,7 @@ module.exports = {
   listCompanies, getCompany, createCompany, updateCompany, bumpCompanyInvoiceCounter, deleteCompany,
   getClients, addClient, updateClient, deleteClient,
   getItems, addItem, updateItem, deleteItem,
-  getClientTransactions, getClientBillsMeta, addTransaction, updateTransactionMeta, saveBillMeta, deleteTransaction, deleteBill,
+  getClientTransactions, getClientBillsMeta, addTransaction, updateTransactionMeta, saveBillMeta, markBillEmailed, deleteTransaction, deleteBill,
+  getEmailSettings, saveEmailSettings,
   getStats, restoreFromObject
 };

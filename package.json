@@ -1,5 +1,5 @@
 {
-  "name": "stark_solutions",
+  "name": "Stark_Industries",
   "version": "1.0.0",
   "description": "Client and Inventory Manager desktop app",
   "main": "main.js",
@@ -12,6 +12,6 @@
   },
   "devDependencies": {
     "electron": "33.0.0",
-    "electron-builder": "^25.0.0"
+    "electron-builder": "^25.1.8"
   }
 }
