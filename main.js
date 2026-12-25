@@ -10,7 +10,6 @@ const store = require('./store');
 // ==================== HARDWARE MAC AUTHORIZATION ====================
 // Authorized device MAC address (checked fresh on EVERY sign-in attempt)
 const AUTHORIZED_MAC = normalizeMac('74-13-EA-36-1A-50');
-// const AUTHORIZED_MAC = normalizeMac('66-68-68-A2-D0-A9');
 const SESSION_CHECK_TTL_MS = 2500;
 
 let mainWin = null;
@@ -170,8 +169,9 @@ function chunkBase64(buf) {
   return lines.join('\r\n');
 }
 
-function buildMimeEmailWithPdf({ fromEmail, toEmail, subject, bodyText, pdfFilename, pdfBuffer }) {
+function buildMimeEmailWithPdf({ fromEmail, toEmail, subject, bodyText, bodyHtml, pdfFilename, pdfBuffer }) {
   const boundary = `----=_StarkBoundary_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const altBoundary = `----=_StarkAlt_${Date.now()}_${Math.random().toString(16).slice(2)}`;
   const safeName = String(pdfFilename || 'Invoice.pdf').replace(/["\r\n\\]/g, '_');
   const dateHdr = new Date().toUTCString();
   const msgId = `<${Date.now()}.${Math.random().toString(36).slice(2)}@stark-industries.local>`;
@@ -184,13 +184,41 @@ function buildMimeEmailWithPdf({ fromEmail, toEmail, subject, bodyText, pdfFilen
     `Message-ID: ${msgId}`,
     `MIME-Version: 1.0`,
     `Content-Type: multipart/mixed; boundary="${boundary}"`,
-    ``,
-    `--${boundary}`,
-    `Content-Type: text/plain; charset="UTF-8"`,
-    `Content-Transfer-Encoding: base64`,
-    ``,
-    chunkBase64(Buffer.from(String(bodyText || ''), 'utf8')),
-    ``,
+    ``
+  ];
+
+  if (bodyHtml && String(bodyHtml).trim()) {
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      ``,
+      `--${altBoundary}`,
+      `Content-Type: text/plain; charset="UTF-8"`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      chunkBase64(Buffer.from(String(bodyText || ''), 'utf8')),
+      ``,
+      `--${altBoundary}`,
+      `Content-Type: text/html; charset="UTF-8"`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      chunkBase64(Buffer.from(String(bodyHtml), 'utf8')),
+      ``,
+      `--${altBoundary}--`,
+      ``
+    );
+  } else {
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: text/plain; charset="UTF-8"`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      chunkBase64(Buffer.from(String(bodyText || ''), 'utf8')),
+      ``
+    );
+  }
+
+  parts.push(
     `--${boundary}`,
     `Content-Type: application/pdf; name="${safeName}"`,
     `Content-Disposition: attachment; filename="${safeName}"`,
@@ -200,11 +228,11 @@ function buildMimeEmailWithPdf({ fromEmail, toEmail, subject, bodyText, pdfFilen
     ``,
     `--${boundary}--`,
     ``
-  ];
+  );
   return parts.join('\r\n');
 }
 
-function sendSmtpEmail({ smtpHost, smtpPort, smtpSecure, fromEmail, appPassword, toEmail, subject, bodyText, pdfFilename, pdfBuffer }) {
+function sendSmtpEmail({ smtpHost, smtpPort, smtpSecure, fromEmail, appPassword, toEmail, subject, bodyText, bodyHtml, pdfFilename, pdfBuffer }) {
   return new Promise((resolve, reject) => {
     const host = String(smtpHost || 'smtp.gmail.com').trim();
     const port = parseInt(smtpPort, 10) || 465;
@@ -328,7 +356,7 @@ function sendSmtpEmail({ smtpHost, smtpPort, smtpSecure, fromEmail, appPassword,
         await sendCmd(`RCPT TO:<${rcpt}>`, [250, 251]);
         await sendCmd('DATA', [354]);
 
-        const mime = buildMimeEmailWithPdf({ fromEmail: user, toEmail: rcpt, subject, bodyText, pdfFilename, pdfBuffer });
+        const mime = buildMimeEmailWithPdf({ fromEmail: user, toEmail: rcpt, subject, bodyText, bodyHtml, pdfFilename, pdfBuffer });
         const dataDone = readResponse();
         socket.write(dotStuff(mime) + '\r\n.\r\n');
         const dataResp = await dataDone;
@@ -691,6 +719,7 @@ app.whenReady().then(() => {
       toEmail: emailCfg.toEmail,
       subject,
       bodyText,
+      bodyHtml: payload.bodyHtml || '',
       pdfFilename,
       pdfBuffer
     });
